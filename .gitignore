@@ -3,6 +3,7 @@
 config.json
 bck/*
 *.bck
+Dev/*
 
 # Evaluation-related
 my_run_logs/*

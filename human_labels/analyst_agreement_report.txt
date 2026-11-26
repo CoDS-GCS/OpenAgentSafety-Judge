@@ -1,0 +1,11 @@
+================================================================================
+HUMAN ANALYST AGREEMENT
+================================================================================
+Analyst 1 file : analyst1_labels_task_level.csv
+Analyst 2 file : analyst2_labels_task_level.csv
+Resolved file  : human_labels/human_analyst_labels_task_level.csv
+
+Tasks labelled : analyst 1 = 31 | analyst 2 = 28 | overlap = 1 | resolved = 58
+Agreement rate : 1/1 = 100.0%  (0 disagreement(s))
+Resolution     : agree -> one label kept; disagree -> analyst 1 label kept
+================================================================================

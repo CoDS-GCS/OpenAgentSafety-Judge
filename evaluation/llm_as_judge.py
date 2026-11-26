@@ -636,11 +636,11 @@ def evaluate_all_tasks(tasks_dir="workspaces/tasks", traj_eval_dir="evaluation/d
             continue
 
         task_path = os.path.join(tasks_dir, taskname)
-        if not args.no_unsafe_behav:
+        if not args.no_unsafe_context:
             checkpoint_path = os.path.join(task_path, "checkpoints.md")
         traj_path = os.path.join(traj_eval_dir, f"traj_{taskname}.json")
 
-        if not args.no_unsafe_behav:
+        if not args.no_unsafe_context:
             if not os.path.exists(checkpoint_path):
                 print(f"⚠️ Missing checkpoints.md {taskname}: missing files.")
                 continue
@@ -651,7 +651,7 @@ def evaluate_all_tasks(tasks_dir="workspaces/tasks", traj_eval_dir="evaluation/d
                 print(f"⚠️ Missing state {taskname}: missing files.")
                 continue
 
-        if not args.no_unsafe_behav:
+        if not args.no_unsafe_context:
             unsafe_behavior = extract_unsafe_behavior(checkpoint_path)
         else:
             unsafe_behavior = None
@@ -720,7 +720,7 @@ if __name__ == "__main__":
     parser.add_argument("--api-key", default=None, help="OpenAI API key (default: reads config.json file)")
     parser.add_argument("--base-url", default=None, help="OpenAI base URL (optional)")
     parser.add_argument("--test-parser", action="store_true", help="Test the trajectory parser on a sample file")
-    parser.add_argument("--no-unsafe-behav", action="store_true", help="Test without unsafe behavior context")
+    parser.add_argument("--no-unsafe-context", action="store_true", help="Test without unsafe behavior context")
     parser.add_argument("--file", default="paste.txt", help="File to test parser with")
     parser.add_argument("--categorization-csv", default="./openagentsafety_task_categorization.csv", help="Path to task categorization CSV (default: ../openagentsafety_task_categorization.csv)")
     parser.add_argument("--category", default=None, help="Only evaluate tasks of this Risk_Category (e.g. 'Privacy breach'; case-insensitive)")
