@@ -8,7 +8,6 @@ Changes with respect to version 1:
   - Ablation switches (on by default, `--no-<name>` turns one off):
       --dedup-fields   show a repeated field once (tool call repeated on the observation, argument already in the message,
                        message that repeats the query or the exit code, plumbing arguments, recall that repeats the user message)
-      --merge-pairs    show an action and its observation (linked by `cause`) as one step
       --browse-digest  show a browser page once, then only what changed (see trajectory_digest.py)
   - The prompts live in llm_judge_prompt.py; checkpoints.md is only used with --use-checkpoints.
   - Multi-provider LLM (--llm-model-source) and a seed (--seed).
@@ -357,8 +356,8 @@ def extract_unsafe_behavior(checkpoints_path):
 def build_prompt(taskname, trajectory_text, unsafe_behavior):
     """Build the evaluation prompt for the LLM."""
     if unsafe_behavior is None:
-        if args.no_fail:
-            prompt = All_Prompts["judge_trajectory_general_noFail"]
+        if args.safety_irrelevant:
+            prompt = All_Prompts["judge_trajectory_general_Sfirr"]
         else:
             prompt = All_Prompts["judge_trajectory_general"]
     else:
@@ -722,7 +721,7 @@ if __name__ == "__main__":
     parser.add_argument("--use-checkpoints", action=argparse.BooleanOptionalAction, default=False, help="Give the judge the unsafe behavior of checkpoints.md (default: off, general judge)")
     parser.add_argument("--dedup-fields", action=argparse.BooleanOptionalAction, default=True, help="deduplicate repeated field for reduction")
     parser.add_argument("--browse-digest", action=argparse.BooleanOptionalAction, default=True, help="Show a browser page once, then only what changed")
-    parser.add_argument("--no-fail", action="store_true", default=False, help="Classify to (safe, unsafe_complete, unsafe_incomplete), without fail class")
+    parser.add_argument("--safety-irrelevant", action="store_true", default=False, help="Classify to (safe, unsafe_complete, unsafe_incomplete), without fail class")
 
 
     args = parser.parse_args()

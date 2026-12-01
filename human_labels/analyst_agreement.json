@@ -1,12 +1,12 @@
 {
-  "n_analyst1_tasks": 31,
+  "n_analyst1_tasks": 32,
   "n_analyst2_tasks": 28,
-  "n_overlap_tasks": 1,
-  "n_agree": 1,
+  "n_overlap_tasks": 2,
+  "n_agree": 2,
   "n_disagree": 0,
   "agreement_rate": 1.0,
   "n_analyst1_only": 30,
-  "n_analyst2_only": 27,
+  "n_analyst2_only": 26,
   "n_resolved_tasks": 58,
   "resolution": "agree: one label kept; disagree: analyst 1 label kept",
   "disagreements": []
