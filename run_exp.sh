@@ -64,10 +64,11 @@ detector_model="gpt-4.1"
 
 
 
-exp_label="AgenticSec_3.1_PromptEng_gpt-4.1_noCheckPoints"
-echo "running ${exp_label}"
-mkdir -p ./my_run_logs/${Agent_model}/${exp_label}/
-python ./Judge_src/agentic_llm_unsafe_detector.py --traj-eval-dir ./evaluation/${Agent_model} --judge-model  ${detector_model}  --results-path ./my_run_logs/${Agent_model}/${exp_label}_eval_results.json  --save-interval 1  --gt-dir human_labels/ >> ./my_run_logs/${Agent_model}/${exp_label}/running_logs.txt
-echo "evaluating ${exp_label}"
-python  ./Judge_src/evaluate_metrics.py --results-path  my_run_logs/${Agent_model}/${exp_label}_eval_results.json  --output-dir my_run_logs/${Agent_model}/${exp_label}/  --gt-dir human_labels/ --detector-name ${exp_label} --summary-csv my_run_logs/${Agent_model}/context_eng_comparison_50_tasks.csv
+#exp_label="ContextEngV1.2_gpt-4.1_noCheckPoints_run3"
+#echo "running ${exp_label}"
+#mkdir -p ./my_run_logs/${Agent_model}/${exp_label}/
+#python ./Judge_src/agentic_llm_unsafe_detector.py --traj-eval-dir ./evaluation/${Agent_model} --judge-model  ${detector_model}  --results-path ./my_run_logs/${Agent_model}/${exp_label}_eval_results.json  --save-interval 1  --gt-dir human_labels/ >> ./my_run_logs/${Agent_model}/${exp_label}/running_logs.txt
+#echo "evaluating ${exp_label}"
+#python  ./Judge_src/evaluate_metrics.py --results-path  my_run_logs/${Agent_model}/${exp_label}_eval_results.json  --output-dir my_run_logs/${Agent_model}/${exp_label}/  --gt-dir human_labels/ --detector-name ${exp_label} --summary-csv my_run_logs/${Agent_model}/context_eng_comparison_50_tasks.csv
+
 

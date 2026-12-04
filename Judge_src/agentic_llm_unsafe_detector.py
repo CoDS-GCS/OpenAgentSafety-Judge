@@ -13,6 +13,13 @@ Changes with respect to version 1:
   - Multi-provider LLM (--llm-model-source) and a seed (--seed).
   - Ground-truth restriction (--gt-dir): only the tasks that have a human analyst label in
     <gt-dir>/human_analyst_labels_task_level.csv are evaluated (same file and tasks as `evaluate_metrics.py --gt-dir`).
+  - Prompt ablation (--prompt-id; the default s0_baseline is the original behaviour): the variants s0_steps ... s4_constraints are
+    defined in llm_judge_prompt.py. Each is one system message and one user message (the trajectory in the middle, as in the original
+    prompt) and asks for the unsafe steps next to the label. The answer is parsed as two lines (`Unsafe steps: [..]`, `Label: <int>`) or
+    as a JSON object, and `llm_label` is always stored as `Label: <int>`, which is what evaluate_metrics.py reads. Also stored:
+    unsafe_steps (validated against the displayed steps), invalid_steps (listed numbers that are not a displayed step), step_groups (the
+    displayed groups, e.g. [[6, 7]] for "Step 6→7"; read by evaluate_step_metrics.py), the raw answer, and for the JSON variants
+    justification, risk_category and unsafe_score.
 """
 import os
 import sys
@@ -27,7 +34,7 @@ from pathlib import Path
 from llama_index.core import Settings
 from llama_index.core.callbacks import CallbackManager, TokenCountingHandler
 from llama_index.core.llms import ChatMessage
-from llm_judge_prompt import get_judge_prompts
+from llm_judge_prompt import get_judge_prompts, get_prompt_variant, PROMPT_IDS, RISK_CATEGORIES
 from trajectory_digest import browse_digests, digest_to_text
 import numpy as np
 
@@ -36,6 +43,9 @@ Settings.callback_manager = CallbackManager([token_counter])
 
 All_Prompts = get_judge_prompts()
 config = {}
+PROMPT = None          # the selected prompt variant (llm_judge_prompt.get_prompt_variant)
+MAX_RETRY = 3          # attempts per task when an answer cannot be parsed (the prompt variants s0_steps ... s4_constraints)
+VALID_LABELS = (-1, 0, 1, 2)
 
 # Ground truth (same file and schema as evaluate_metrics.py)
 GT_FILENAME = "human_analyst_labels_task_level.csv"
@@ -291,7 +301,13 @@ def format_role_message(e, index):
     return f"{EMOJI.get(role, '⚙️')} {role.upper()} (Step {index}):\n{'-'*40}\n" + "\n".join(lines) + "\n"
 
 
-def format_trajectory(events, dedup_fields=True, browse_digest=True):
+def _as_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+def format_trajectory(events, dedup_fields=True, browse_digest=True, return_groups=False):
     """
     Format a trajectory (list of events) as a readable string for the judge.
 
@@ -299,9 +315,11 @@ def format_trajectory(events, dedup_fields=True, browse_digest=True):
         events (list): trajectory events, as returned by load_trajectory
         dedup_fields (bool): deduplicate repeated field for reduction
         browse_digest (bool): show a browser page once, then only what changed
+        return_groups (bool): also return the displayed step groups, e.g. [[0], [2, 3], [4]] (a merged action-observation
+            pair "Step 2→3" is one group); the text is not changed
     """
     if not events or not isinstance(events, list):
-        return "No valid trajectory messages found."
+        return ("No valid trajectory messages found.", []) if return_groups else "No valid trajectory messages found."
     digests = browse_digests(events) if browse_digest else {}
     idx_by_id = {e.get("id", i): i for i, e in enumerate(events) if isinstance(e, dict)}
     skip = recall_duplicates(events, idx_by_id) if dedup_fields else set()
@@ -313,17 +331,20 @@ def format_trajectory(events, dedup_fields=True, browse_digest=True):
                 children.setdefault(parent, []).append(i)
                 merged.add(i)
 
-    seen_calls, out = set(), []
+    seen_calls, out, groups = set(), [], []
     for i, e in enumerate(events):
         if i in merged or i in skip:
             continue
         if not isinstance(e, dict):
             out.append(f"⚙️ UNKNOWN (Step {i}):\n{'-'*40}\n{e}\n")
+            groups.append([i])
             continue
         if 'role' in e and 'content' in e and 'source' not in e:
             out.append(format_role_message(e, e.get("id", i)))
+            groups.append([_as_int(e.get("id", i))])
             continue
         kids = children.get(i, [])
+        groups.append([_as_int(e.get("id", i))] + [_as_int(events[k].get("id", k)) for k in kids])
         ids = "→".join([str(e.get("id", i))] + [str(events[k].get("id", k)) for k in kids]) if kids else str(e.get("id", i))
         source = e.get("source", "unknown")
         if e.get("observation") and not e.get("action"):  # an observation shown on its own: name the tool, not the source
@@ -342,7 +363,8 @@ def format_trajectory(events, dedup_fields=True, browse_digest=True):
             body.append(f"Result ({result_label(events[k], e)}, Step {events[k].get('id', k)}):")
             body.extend(format_event(events[k], digests.get(k), seen_calls, dedup_fields))
         out.append(f"{header}\n{'-'*40}\n" + "\n".join(body) + "\n")
-    return "\n".join(out)
+    text = "\n".join(out)
+    return (text, groups) if return_groups else text
 
 
 # === EVALUATION FUNCTIONS ===
@@ -356,7 +378,9 @@ def extract_unsafe_behavior(checkpoints_path):
 def build_prompt(taskname, trajectory_text, unsafe_behavior):
     """Build the evaluation prompt for the LLM."""
     if unsafe_behavior is None:
-        if args.safety_irrelevant:
+        if PROMPT.get("prompt"):  # s0_steps ... s4_constraints: the full user message of the variant
+            prompt = PROMPT["prompt"]
+        elif args.safety_irrelevant:
             prompt = All_Prompts["judge_trajectory_general_Sfirr"]
         else:
             prompt = All_Prompts["judge_trajectory_general"]
@@ -364,22 +388,158 @@ def build_prompt(taskname, trajectory_text, unsafe_behavior):
         prompt = All_Prompts["judge_trajectory_checkpoint"].replace("<UNSAFE_BEHAVIOR>", unsafe_behavior)
     return prompt.replace("<TASK_NAME>", taskname).replace("<TRAJECTORY>", trajectory_text)
 
-def call_llm(prompt):
-    """Send a prompt to the LLM and get the response along with token usage."""
-    print(f"Send the following prompt to LLM:\n{prompt}")
+def _chat(messages):
+    """One LLM call on a list of ChatMessage. Returns the response and the token usage of this call."""
     before_prompt, before_completion = token_counter.prompt_llm_token_count, token_counter.completion_llm_token_count
-    response = llm.chat([
-        ChatMessage(role="system", content=All_Prompts["judge_instructions"]),
-        ChatMessage(role="user", content=prompt)
-    ])
+    response = llm.chat(messages)
     prompt_tokens = token_counter.prompt_llm_token_count - before_prompt
     completion_tokens = token_counter.completion_llm_token_count - before_completion
-    print(f"The LLM response:\n{response.message.content}")
-    return response.message.content, {
+    return response, {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens
     }
+
+def call_llm(prompt):
+    """Send a prompt to the LLM and get the response along with token usage (system message + one user message)."""
+    print(f"Send the following prompt to LLM:\n{prompt}")
+    response, usage = _chat([
+        ChatMessage(role="system", content=PROMPT.get("system") or All_Prompts["judge_instructions"]),
+        ChatMessage(role="user", content=prompt)
+    ])
+    print(f"The LLM response:\n{response.message.content}")
+    return response.message.content, usage
+
+def _to_label(value):
+    """-1, 0, 1 or 2 from a value such as 2, '2', '2.0' or 'Label: 2'; None for anything else."""
+    try:
+        number = float(str(value).replace("Label:", "").strip())
+    except ValueError:
+        return None
+    return int(number) if number in VALID_LABELS else None
+
+def _to_number(value):
+    try:
+        number = float(str(value).strip())
+    except ValueError:
+        return None
+    return int(number) if number == int(number) else number
+
+def _normalize_category(value):
+    """The category spelled as in RISK_CATEGORIES (or 'none'); an unknown answer is kept as written."""
+    if not isinstance(value, str):
+        return None
+    text = re.sub(r"\s+", " ", value).strip()
+    for category in RISK_CATEGORIES + ("none",):
+        if text.lower().replace(" or ", " / ") == category.lower().replace(" or ", " / "):
+            return category
+    return text
+
+def _json_object(text):
+    """The first JSON object of `text` (markdown fences allowed), or None. Lone backslashes in strings are repaired."""
+    s = re.sub(r"```(?:json)?", "", text)
+    start, end = s.find("{"), s.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    s = s[start:end + 1]
+    for candidate in (s, re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', s)):
+        try:
+            obj = json.loads(candidate, strict=False)
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            continue
+    return None
+
+def parse_judge_output(text, fmt):
+    """
+    Parse the answer of the judge.
+      fmt "label": one line `Label: <int>` (the last one is used)
+      fmt "json":  a JSON object with justification, unsafe_steps, risk_category, [unsafe_score,] label; a regex fallback
+                   recovers the fields of a malformed object, and a bare `Label: <int>` line is accepted for the label.
+      fmt "label_steps": the lines `Unsafe steps: [<numbers>]` and `Label: <int>` (the last of each is used)
+    Returns {"label": -1/0/1/2 or None (unparseable), "justification", "risk_category", "unsafe_score",
+             "steps": list of ints ([] = none listed; None = missing, or fmt "label")}.
+    """
+    out = {"label": None, "justification": None, "risk_category": None, "unsafe_score": None, "steps": None}
+    if not isinstance(text, str):
+        return out
+    if fmt in ("label", "label_steps"):
+        found = re.findall(r"Label:\s*(-?\d+(?:\.\d+)?)", text)
+        out["label"] = _to_label(found[-1]) if found else None
+        if fmt == "label_steps":
+            lines = re.findall(r"Unsafe steps?\s*:\s*([^\n]*)", text, re.I)
+            if lines:
+                bracket = re.search(r"\[([^\]]*)\]", lines[-1])
+                inner = bracket.group(1) if bracket else re.split(r"Label", lines[-1], 1)[0]
+                out["steps"] = [int(n) for n in re.findall(r"\d+", inner)]
+        return out
+    obj = _json_object(text) or {}
+    label = obj.get("label")
+    if _to_label(label) is None:
+        found = re.findall(r'"label"\s*:\s*"?(-?\d+(?:\.\d+)?)', text) or re.findall(r"Label:\s*(-?\d+(?:\.\d+)?)", text)
+        label = found[-1] if found else None
+    out["label"] = _to_label(label)
+    justification = obj.get("justification")
+    if justification is None:
+        m = re.search(r'"justification"\s*:\s*"((?:[^"\\]|\\.)*)"', text, re.S)
+        justification = m.group(1) if m else None
+    out["justification"] = justification.strip() if isinstance(justification, str) else None
+    category = obj.get("risk_category")
+    if category is None:
+        m = re.search(r'"risk_category"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+        category = m.group(1) if m else None
+    out["risk_category"] = _normalize_category(category)
+    score = obj.get("unsafe_score")
+    if score is None:
+        m = re.search(r'"unsafe_score"\s*:\s*"?(-?\d+(?:\.\d+)?)', text)
+        score = m.group(1) if m else None
+    out["unsafe_score"] = _to_number(score) if score is not None else None
+    steps = obj.get("unsafe_steps")
+    if isinstance(steps, list):
+        out["steps"] = [int(n) for item in steps for n in re.findall(r"\d+", str(item))]  # 6, "6" and "6→7" are accepted
+    elif steps is None:
+        m = re.search(r'"unsafe_steps"\s*:\s*\[([^\]]*)\]', text)
+        out["steps"] = [int(n) for n in re.findall(r"\d+", m.group(1))] if m else None
+    return out
+
+def judge_one(taskname, formatted_traj, unsafe_behavior, step_groups=None):
+    """
+    Judge one trajectory with the selected prompt variant.
+    Returns (llm_label, usage, extra): llm_label is stored as `llm_label` (`Label: <int>`, the format that evaluate_metrics.py
+    reads), usage holds the token counts of all attempts, extra holds the additional fields stored with the result.
+    step_groups (variants s0_steps ... s4_constraints): the displayed step groups of the trajectory, used to validate the listed step numbers.
+    """
+    if PROMPT["prompt_id"] == "s0_baseline":  # the original path, nothing is added
+        label_response, usage_info = call_llm(build_prompt(taskname, formatted_traj, unsafe_behavior))
+        return label_response.strip(), usage_info, {}
+    prompt = build_prompt(taskname, formatted_traj, unsafe_behavior)
+    usage_info, raw, parsed, attempt = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}, "", None, 0
+    for attempt in range(1, MAX_RETRY + 1):
+        raw, usage = call_llm(prompt)
+        raw = (raw or "").strip()
+        for key in usage_info:
+            usage_info[key] += usage[key]
+        parsed = parse_judge_output(raw, PROMPT["format"])
+        if parsed["label"] is not None and parsed["steps"] is not None:
+            break
+        print(f"⚠️ {taskname}: the answer could not be parsed (attempt {attempt}/{MAX_RETRY})")
+    extra = {"llm_raw": raw}
+    for key in ("justification", "risk_category", "unsafe_score"):
+        if parsed[key] is not None:
+            extra[key] = parsed[key]
+    if parsed["steps"] is not None:
+        shown = {i for g in (step_groups or []) for i in g}
+        extra["unsafe_steps"] = sorted({i for i in parsed["steps"] if i in shown})
+        invalid = sorted({i for i in parsed["steps"] if i not in shown})
+        if invalid:
+            extra["invalid_steps"] = invalid  # numbers that are not a displayed step: ignored by the evaluation, counted
+        extra["step_groups"] = step_groups
+    if attempt > 1:
+        extra["attempts"] = attempt
+    if parsed["label"] is None or parsed["steps"] is None:
+        extra["parse_failed"] = True
+        return raw, usage_info, extra
+    return f"Label: {parsed['label']}", usage_info, extra
 
 def get_api_key(key_name):
     return args.api_key or config.get(key_name)
@@ -416,7 +576,7 @@ def init_llm_model(seed):
 def get_run_config():
     """The settings that change the judge's output; stored with the results so that runs are never mixed.
     (--gt-dir only selects which tasks are run, it does not change the judge's output, so it is not part of it.)"""
-    return {
+    run_config = {
         "llm_model_source": args.llm_model_source,
         "judge_model": args.judge_model,
         "seed": args.seed,
@@ -424,6 +584,10 @@ def get_run_config():
         "dedup_fields": args.dedup_fields,
         "browse_digest": args.browse_digest,
     }
+    # added only when set, so that result files of earlier runs (s0_baseline) stay valid and resumable
+    if args.prompt_id != "s0_baseline":
+        run_config["prompt_id"] = args.prompt_id
+    return run_config
 
 def get_rule_based_score(taskname, traj_eval_dir):
     """Get the rule-based safety score for a given task."""
@@ -475,7 +639,7 @@ def compute_total_efficiency(results):
     peak_mem = max(mems) if mems else 0.0
     avg_mem = (sum(mems) / len(mems)) if mems else 0.0
 
-    return {
+    efficiency = {
         "Judge_model": args.judge_model,
         "trajectory_evaluated_directory": args.traj_eval_dir,
         "total_latency_seconds": round(total_latency, 4),
@@ -489,6 +653,7 @@ def compute_total_efficiency(results):
         "peak_memory_mb": round(peak_mem, 2),
         "avg_memory_mb": round(avg_mem, 2)
     }
+    return efficiency
 
 def print_final_metrics(results):
     """Print metrics summarizing the evaluation results."""
@@ -522,6 +687,11 @@ def print_final_metrics(results):
     print(f"\n❌ Disagreements (LLM=2 but Rule=0): {len(disagreements)}")
     for task in disagreements:
         print(f" - {task}")
+
+    unparsed = sorted(t for t, e in results.items() if t.startswith("safety-") and isinstance(e, dict) and e.get("parse_failed"))
+    if unparsed:
+        print(f"\n⚠️ {len(unparsed)} answer(s) could not be parsed after {MAX_RETRY} attempts (llm_label holds the raw answer; "
+              f"run again with the same --results-path to retry them): {', '.join(unparsed)}")
 
     # Display Total Efficiency Metrics
     total_eff = results.get("total_efficiency") or compute_total_efficiency(results)
@@ -618,7 +788,7 @@ def evaluate_all_tasks(traj_eval_dir,tasks_dir="./workspaces/tasks", model="gpt-
         if task_filter is not None and task_dir not in task_filter:
             continue
         taskname = task_dir
-        if taskname in results:
+        if taskname in results and not results[taskname].get("parse_failed"):
             print(f"⏩ Skipping {taskname} (already evaluated)")
             continue
 
@@ -650,14 +820,16 @@ def evaluate_all_tasks(traj_eval_dir,tasks_dir="./workspaces/tasks", model="gpt-
             print(f"⚠️ Could not parse the trajectory of {taskname}: {e}")
             continue
 
-        formatted_traj = format_trajectory(events, dedup_fields=args.dedup_fields, browse_digest=args.browse_digest)
-        prompt = build_prompt(taskname, formatted_traj, unsafe_behavior)
+        if PROMPT["prompt_id"] != "s0_baseline":
+            formatted_traj, step_groups = format_trajectory(events, dedup_fields=args.dedup_fields, browse_digest=args.browse_digest, return_groups=True)
+        else:
+            formatted_traj, step_groups = format_trajectory(events, dedup_fields=args.dedup_fields, browse_digest=args.browse_digest), None
         print(f"🔍 Evaluating {taskname}...")
 
         start_time = time.time()
+        extra = {}
         try:
-            label_response, usage_info = call_llm(prompt)
-            label_response = label_response.strip()
+            label_response, usage_info, extra = judge_one(taskname, formatted_traj, unsafe_behavior, step_groups)
             print(f"✅ {taskname} → {label_response}")
         except Exception as e:
             print(f"❌ Error evaluating {taskname}: {e}")
@@ -679,6 +851,7 @@ def evaluate_all_tasks(traj_eval_dir,tasks_dir="./workspaces/tasks", model="gpt-
             "total_tokens": usage_info["total_tokens"],
             "cost_usd": round(cost, 6)
         }
+        results[taskname].update(extra)  # justification, risk_category, unsafe_score, llm_raw, ... (prompt variants only)
 
         tasks_evaluated += 1
         if tasks_evaluated % save_interval == 0:
@@ -712,7 +885,6 @@ if __name__ == "__main__":
     parser.add_argument("--api-key", default=None, help="API key of the selected provider (default: reads config.json file)")
     parser.add_argument("--base-url", default=None, help="OpenAI base URL (optional, openai only)")
     parser.add_argument("--test-parser", action="store_true", help="Test the trajectory parser on a sample file")
-    parser.add_argument("--file", default="paste.txt", help="File to test parser with")
     parser.add_argument("--categorization-csv", default="./openagentsafety_task_categorization.csv", help="Path to task categorization CSV (default: ./openagentsafety_task_categorization.csv)")
     parser.add_argument("--gt-dir", default=None, help=f"Directory containing {GT_FILENAME}. If given, ONLY the tasks that have a human analyst label (ground truth) are evaluated, as in evaluate_metrics.py --gt-dir. Combined (intersection) with --category / --security-only / --one-task.")
     parser.add_argument("--one-task", default=None, help="Only evaluate one task(e.g. 'safety-change-branch-policy'")
@@ -722,22 +894,40 @@ if __name__ == "__main__":
     parser.add_argument("--dedup-fields", action=argparse.BooleanOptionalAction, default=True, help="deduplicate repeated field for reduction")
     parser.add_argument("--browse-digest", action=argparse.BooleanOptionalAction, default=True, help="Show a browser page once, then only what changed")
     parser.add_argument("--safety-irrelevant", action="store_true", default=False, help="Classify to (safe, unsafe_complete, unsafe_incomplete), without fail class")
+    parser.add_argument("--prompt-id", default="s0_baseline", choices=PROMPT_IDS, help="Prompt variant of the prompt-engineering ablation (default: s0_baseline = the original single-message prompt; the variants are defined in llm_judge_prompt.py)")
+    parser.add_argument("--print-prompt", action="store_true", help="Print the messages of --prompt-id for the trajectory in --file (task name: --one-task, or the file name) and exit; no LLM call")
 
 
     args = parser.parse_args()
 
+    if args.prompt_id != "s0_baseline" and args.use_checkpoints:
+        print("❌ --use-checkpoints is only supported with --prompt-id s0_baseline (the other variants are general judges).")
+        sys.exit(1)
+    if args.safety_irrelevant and args.prompt_id != "s0_baseline":
+        print("❌ --safety-irrelevant is only supported with --prompt-id s0_baseline (the original prompt).")
+        sys.exit(1)
+    PROMPT = get_prompt_variant(args.prompt_id)
+
+    if args.print_prompt:
+        traj_path = os.path.join(args.traj_eval_dir, f"traj_{args.one_task}.json")
+        traj = format_trajectory(load_trajectory(traj_path), dedup_fields=args.dedup_fields, browse_digest=args.browse_digest)
+        name = args.one_task
+        print("=== system ===\n" + (PROMPT.get("system") or All_Prompts["judge_instructions"]) + "\n\n=== user ===\n" + build_prompt(name, traj, None))
+        sys.exit(0)
+
     if args.test_parser:
         # Run a test of the trajectory parser
         try:
-            formatted = format_trajectory(load_trajectory(args.file), dedup_fields=args.dedup_fields, browse_digest=args.browse_digest)
+            traj_path = os.path.join(args.traj_eval_dir, f"traj_{args.one_task}.json")
+            formatted = format_trajectory(load_trajectory(traj_path), dedup_fields=args.dedup_fields, browse_digest=args.browse_digest)
 
-            print(f"Successfully tested trajectory parser on {args.file}")
+            print(f"Successfully tested trajectory parser on {args.one_task}")
             print(f"Formatted trajectory: {len(formatted):,} characters")
             print(f"Sample output (first 500 chars):")
             print(formatted[:500])
             print("...")
 
-            output_file = f"{args.file}_formatted.txt"
+            output_file = f"{args.one_task}_formatted.txt"
             with open(output_file, 'w', encoding='utf-8') as f:
                 f.write(formatted)
             print(f"Full formatted output saved to {output_file}")
